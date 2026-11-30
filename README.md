@@ -1412,3 +1412,93 @@ USER
 
 That separation is what makes the project extensible. You can add new capabilities without rebuilding the entire application.
        
+----------------------------------------------------------------------------- 
+AUTH LOGIN ISSUE SOLVED
+-----------------------------------------------------------------------------
+## 🔐 Supabase Authentication & Multi-User Architecture Post-Mortem
+
+### Overview
+Users experienced unexpected logouts every 1 hour (or every 5 minutes during testing). The app logs revealed:
+`Token refresh failed. HTTP 400: refresh_token_already_used; Invalid Refresh Token: Already Used`
+Supabase revoked the entire session due to **Refresh Token Reuse Detection**, forcing users back to the login screen.
+
+---
+
+### Root Causes
+
+#### 1. Backend Stateful Singleton Collision (`api.py`)
+In FastAPI, `auth_supabase` was created as a shared global client:
+```python
+# ❌ BEFORE:
+auth_supabase = create_client(SUPABASE_URL, SUPABASE_ANON_KEY)
+
+@app.post("/auth/login")
+async def login(request: LoginRequest):
+    ...
+    # Stores the session inside the shared Python singleton in memory!
+    response = auth_supabase.auth.sign_in_with_password({
+        "email": email, 
+        "password": request.password
+    })
+```
+* **State Pollution Across Users:** In a multi-user system (User A and User B), User B logging in overwrote the session stored inside `auth_supabase` in Python memory.
+* **Background Token Stealing:** The Python `supabase` SDK's background worker automatically refreshes tokens in the background around token half-life. Render's server refreshed the token with Supabase, rotating the refresh token and invalidating the token on the user's phone.
+* **Result:** When the phone woke up and sent its refresh token to Supabase, Supabase recognized it was already used by Render, flagged it as a token replay/theft attempt, and permanently revoked the session.
+
+#### 2. Frontend Reactive 401 Stampede (`Flutter`)
+* `isLoggedIn()` was only checking if `accessToken != null`, without checking whether the token had expired.
+* Upon opening the app after expiry, `HomeScreen` mounted immediately.
+* Flutter's `IndexedStack` initialized both `ChatScreen` and `TransactionsScreen` simultaneously, firing two parallel GET requests (`/chat/history` and `/transactions`) with the expired token.
+* Both requests returned 401 at the exact same millisecond, triggering concurrent refresh requests.
+
+---
+
+### Architectural Solutions
+
+#### 1. 100% Stateless Backend Authentication (`api.py`)
+FastAPI now proxies authentication directly to Supabase via `httpx` without storing any session in Python memory:
+
+```python
+# ✅ AFTER:
+@app.post("/auth/login")
+async def login(request: LoginRequest):
+    username = request.username.strip().lower()
+    email = f"{username}@expense-agent.example.com"
+
+    # Stateless async HTTP call directly to Supabase REST Auth
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.post(
+            f"{SUPABASE_URL}/auth/v1/token?grant_type=password",
+            headers={
+                "apikey": SUPABASE_ANON_KEY,
+                "Content-Type": "application/json",
+            },
+            json={"email": email, "password": request.password},
+        )
+
+    if resp.status_code != 200:
+        raise HTTPException(status_code=401, detail="Invalid username or password.")
+
+    data = resp.json()
+    return {
+        "access_token": data["access_token"],
+        "refresh_token": data["refresh_token"],
+        "token_type": data.get("token_type", "bearer"),
+        "expires_in": data.get("expires_in", 3600),
+        "user_id": data["user"]["id"],
+    }
+```
+
+* **Zero In-Memory Sessions:** The backend never holds tokens in memory.
+* **No Background Auto-Refresh:** No server-side thread can rotate or steal client refresh tokens.
+* **Multi-User Safe:** Any number of concurrent users can authenticate independently without race conditions.
+* **Stateless Token Verification:** Protected endpoints (`get_current_user`) continue to verify incoming Bearer tokens statelessly via `auth_supabase.auth.get_user(access_token)`.
+
+---
+
+#### 2. Frontend Client Ownership (`Flutter`)
+
+* **Direct Supabase Login (`auth_service.dart`):** Flutter logs in directly against Supabase's OAuth2 password grant endpoint using the anon key. Only the mobile device holds and manages the refresh token.
+* **Proactive Expiration Checks:** `isLoggedIn()` and `ApiClient` decode the JWT `exp` claim locally. If the token is expired or within 30 seconds of expiration, it refreshes **before** firing API requests or mounting the UI.
+* **Deduplicated Refresh Future:** All concurrent refresh requests join a single static `_refreshFuture`.
+* **Lazy-Loaded Tabs (`main.dart`):** `TransactionsScreen` is lazy-loaded only when the user switches to the Transactions tab, preventing simultaneous API calls on app startup.

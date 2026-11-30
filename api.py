@@ -1,5 +1,6 @@
 import re
 import asyncio
+import hashlib
 import httpx
 from contextlib import asynccontextmanager
 
@@ -11,7 +12,8 @@ from pydantic import BaseModel
 from agent import create_expense_agent, process_message
 
 from pathlib import Path
-from datetime import date, datetime
+from datetime import date, datetime, timezone
+from decimal import Decimal, ROUND_HALF_UP
 
 from langchain_core.messages import (
     HumanMessage,
@@ -28,10 +30,8 @@ from supabase import create_client, Client
 
 load_dotenv()
 
-from zoneinfo import ZoneInfo
 from typing import Literal
 from langchain_groq import ChatGroq
-from langchain_mcp_adapters.client import MultiServerMCPClient
 # -------------------------------------------
 
 SUPABASE_URL = os.getenv("SUPABASE_PROJECT_URL")
@@ -485,6 +485,7 @@ async def create_transaction(
 class AutoSmsRequest(BaseModel):
     sender: str
     body: str
+    received_at: int | None = None
 
 
 class AutoSmsExtraction(BaseModel):
@@ -492,6 +493,41 @@ class AutoSmsExtraction(BaseModel):
     amount_rupees: float | None = None
     transaction_type: Literal["expense", "income"] | None = None
     note: str | None = None
+
+
+def _auto_sms_idempotency_key(
+    sender: str,
+    sms_body: str,
+    received_at: int | None = None,
+) -> str:
+    normalized_body = re.sub(r"\s+", " ", sms_body).strip().casefold()
+    reference_match = re.search(
+        r"\b(?:upi\s*)?(?:ref(?:erence)?|rrn|utr)\s*"
+        r"(?:no\.?|number)?\s*[:#-]?\s*([a-z0-9]{6,})\b",
+        normalized_body,
+        re.IGNORECASE,
+    )
+
+    if reference_match:
+        identity = f"reference:{reference_match.group(1).upper()}"
+    elif received_at is not None:
+        identity = f"sms:{sender.strip().casefold()}:{received_at}"
+    else:
+        identity = f"sms:{sender.strip().casefold()}:{normalized_body}"
+
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+
+def _find_auto_sms_transaction(user_id: str, idempotency_key: str):
+    response = (
+        supabase.table("transactions")
+        .select("id")
+        .eq("user_id", user_id)
+        .eq("source_sms_hash", idempotency_key)
+        .limit(1)
+        .execute()
+    )
+    return response.data[0] if response.data else None
 
 
 @app.post("/transactions/auto-sms")
@@ -505,7 +541,21 @@ async def process_auto_sms(
     if not sms_body:
         raise HTTPException(400, detail="SMS body cannot be empty.")
 
+    idempotency_key = _auto_sms_idempotency_key(
+        sender,
+        sms_body,
+        request.received_at,
+    )
+
     try:
+        existing_transaction = _find_auto_sms_transaction(user_id, idempotency_key)
+        if existing_transaction:
+            return {
+                "status": "duplicate",
+                "message": "This SMS transaction was already recorded.",
+                "transaction_id": existing_transaction["id"],
+            }
+
         # 1. Verify SMS and extract transaction details.
         model = ChatGroq(
             model="openai/gpt-oss-20b",
@@ -572,47 +622,57 @@ async def process_auto_sms(
                 "message": "Could not extract valid transaction details."
             }
 
-        # 4. Create MCP client for the authenticated user.
-        client = MultiServerMCPClient({
-            "expenses": {
-                "transport": "stdio",
-                "command": "uv",
-                "args": ["run", "python", "server.py"],
-                "env": {
-                    **os.environ,
-                    "EXPENSE_USER_ID": user_id,
-                },
-            }
-        })
-
-        tools = await client.get_tools()
-
-        add_tool = next(
-            (tool for tool in tools if tool.name == "add_transaction"),
-            None,
+        # Insert directly with a database-enforced idempotency key. A repeated
+        # SMS request returns the transaction created by the first request.
+        amount_paise = int(
+            (Decimal(str(extraction.amount_rupees)) * 100).quantize(
+                Decimal("1"),
+                rounding=ROUND_HALF_UP,
+            )
         )
+        if amount_paise <= 0:
+            return {
+                "status": "ignored",
+                "message": "Could not extract a valid transaction amount.",
+            }
 
-        if add_tool is None:
-            raise RuntimeError("MCP add_transaction tool not found.")
-
-        # 5. Use the existing MCP tool to save the transaction.
-        result = await add_tool.ainvoke({
-            "amount_rupees": extraction.amount_rupees,
-            "transaction_type": extraction.transaction_type,
-            "payment_method": "upi",
-            "category": "Other",
-            "subcategory": "",
-            "note": extraction.note or "UPI transaction",
-            "occurred_on": "",
-        })
-
-        if isinstance(result, str) and result.startswith("Error"):
-            raise RuntimeError(result)
+        try:
+            response = (
+                supabase.table("transactions")
+                .insert({
+                    "user_id": user_id,
+                    "amount_paise": amount_paise,
+                    "transaction_type": extraction.transaction_type,
+                    "payment_method": "upi",
+                    "category": "Other",
+                    "subcategory": None,
+                    "note": extraction.note or "UPI transaction",
+                    "occurred_on": datetime.now(timezone.utc).isoformat(),
+                    "source_sms_hash": idempotency_key,
+                })
+                .select("id")
+                .single()
+                .execute()
+            )
+            transaction_id = response.data["id"]
+        except Exception:
+            existing_transaction = _find_auto_sms_transaction(
+                user_id,
+                idempotency_key,
+            )
+            if not existing_transaction:
+                raise
+            transaction_id = existing_transaction["id"]
+            return {
+                "status": "duplicate",
+                "message": "This SMS transaction was already recorded.",
+                "transaction_id": transaction_id,
+            }
 
         return {
             "status": "success",
             "message": "UPI transaction added successfully.",
-            "mcp_result": result,
+            "transaction_id": transaction_id,
         }
 
     except HTTPException:
