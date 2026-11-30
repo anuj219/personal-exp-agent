@@ -614,6 +614,8 @@ The project previously moved away from using ChromaDB as the persistent memory s
 
 The current architecture should be treated as Supabase-backed memory, not a requirement to run a separate ChromaDB server.
 
+The automatic SMS transaction endpoint also retrieves relevant memories for the authenticated user and uses applicable category preferences when classifying a transaction.
+
 ---
 
 # 9. Complete Request Lifecycle
